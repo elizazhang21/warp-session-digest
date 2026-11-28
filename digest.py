@@ -21,6 +21,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -550,212 +551,314 @@ You are a concise summarizer.
 """
 
 
-def agy_acp(exe, prompt, model, timeout):
-    """One isolated `agy acp` turn: writes state & a minimal no-tools agent to a per-call dir under AGY_WORKDIR, never ~/.gemini/antigravity-cli."""
-    state_dir = None
+def _seed_agy_auth(app_dir, seeded):
+    """Copy file-based agy OAuth tokens (used when OS keychain is unavailable/locked) into the isolated app-data dir."""
+    os.mkdir(app_dir, 0o700)
     try:
-        os.makedirs(AGY_WORKDIR, exist_ok=True)
-        state_dir = tempfile.mkdtemp(dir=AGY_WORKDIR, prefix="acp-")
-        agent_dir = os.path.join(state_dir, ".agents", "agents", "summarizer")
-        os.makedirs(agent_dir, exist_ok=True)
-        with open(os.path.join(agent_dir, "agent.md"), "w", encoding="utf-8") as f:
-            f.write(AGY_AGENT_MD)
-    except OSError as e:
-        if state_dir:
-            shutil.rmtree(state_dir, ignore_errors=True)
-        return False, f"cannot prepare agy scratch dir: {e}"
-    gemini_dir = os.path.relpath(state_dir, HOME)
-    cmd = [exe, "acp", "--agent", "summarizer", "--gemini-dir", gemini_dir, "--app-data-dir", "state", "--include-default-customizations=false", "--disable-telemetry"]
-    popen_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if IS_WIN else {"start_new_session": True}
-    try:
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=state_dir, **popen_kw)
-    except OSError as e:
-        shutil.rmtree(state_dir, ignore_errors=True)
-        return False, f"cannot run agy: {e}"
-
-    deadline = time.monotonic() + timeout
-    out_q, err_chunks, chunks = queue.Queue(), [], []
-    timed_out, done, proc_lock = threading.Event(), threading.Event(), threading.Lock()
-    reaped = False
-
-    def terminate_proc(force=False):
-        with proc_lock:
-            if reaped:
-                return
-            try:
-                if IS_WIN:
-                    if force:
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=3,
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    else:
-                        p.terminate()
-                else:
-                    os.killpg(p.pid, signal.SIGKILL if force else signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
-                if IS_WIN and force:
-                    try:
-                        p.kill()
-                    except OSError:
-                        pass
-
-    def on_timeout():
-        timed_out.set()
-        terminate_proc(force=False)
-        if not done.wait(3):
-            terminate_proc(force=True)
-
-    def read_stdout():
+        with os.scandir(AGY) as it:
+            entries = list(it)
+    except OSError:
+        return
+    r_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.name.endswith("-oauth-token"):
+            continue
+        rfd = None
         try:
-            for raw in p.stdout:
-                out_q.put(raw)
-        except (OSError, ValueError):
-            pass
+            rfd = os.open(entry.path, r_flags)
+            if not stat.S_ISREG(os.fstat(rfd).st_mode):
+                continue
+            src = os.fdopen(rfd, "rb")
+            rfd = None
+            with src:
+                data = src.read()
+        except OSError:
+            continue
         finally:
-            try:
-                p.stdout.close()
-            except OSError:
-                pass
-            out_q.put(None)
-
-    def read_stderr():
-        kept = 0
+            if rfd is not None:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+        dst = os.path.join(app_dir, entry.name)
+        wfd = None
         try:
-            while True:
-                data = p.stderr.read(65536)
-                if not data:
-                    break
-                if kept < 65536:
-                    take = data[: 65536 - kept]
-                    err_chunks.append(take)
-                    kept += len(take)
-        except (OSError, ValueError):
-            pass
-        finally:
+            wfd = os.open(dst, w_flags, 0o600)
+            seeded.append(dst)
+            out_f = os.fdopen(wfd, "wb")
+            wfd = None
+            with out_f:
+                out_f.write(data)
+        except OSError:
+            if wfd is not None:
+                try:
+                    os.close(wfd)
+                except OSError:
+                    pass
             try:
-                p.stderr.close()
+                os.unlink(dst)
             except OSError:
                 pass
 
-    timer = threading.Timer(timeout, on_timeout)
-    timer.daemon = True
-    t_out = threading.Thread(target=read_stdout, daemon=True)
-    t_err = threading.Thread(target=read_stderr, daemon=True)
-    timer.start()
-    t_out.start()
-    t_err.start()
 
-    def stderr_text(wait_s=0.3):
-        t_err.join(timeout=wait_s)
-        return b"".join(list(err_chunks)).decode("utf-8", "replace").strip()
-
-    def send(obj):
-        if timed_out.is_set() or time.monotonic() >= deadline:
-            raise TimeoutError()
-        p.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-        p.stdin.flush()
-
-    def recv(want_id):
-        while True:
-            rem = deadline - time.monotonic()
-            if timed_out.is_set() or rem <= 0:
-                raise TimeoutError()
-            try:
-                raw = out_q.get(timeout=rem)
-            except queue.Empty:
-                raise TimeoutError()
-            if raw is None:
-                return None
-            if not raw.strip():
-                continue
-            try:
-                msg = json.loads(raw.decode("utf-8", "replace"))
-            except ValueError:
-                continue
-            if not isinstance(msg, dict):
-                continue
-            if "method" in msg and msg.get("id") is not None:
-                # server-initiated request (e.g. tool permission): deny so no tool can run and server never hangs
-                if msg["method"] == "session/request_permission":
-                    send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
-                else:
-                    send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
-            elif msg.get("method") == "session/update":
-                upd = (msg.get("params") or {}).get("update") or {}
-                if upd.get("sessionUpdate") == "agent_message_chunk":
-                    c = upd.get("content") or {}
-                    if c.get("type") == "text":
-                        chunks.append(c.get("text") or "")
-            elif msg.get("id") == want_id:
-                return msg
-
-    def rpc(req_id, method, params):
-        send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-        resp = recv(req_id)
-        if resp is None:
-            if timed_out.is_set():
-                raise TimeoutError()
-            err_txt = stderr_text()
-            return None, f"agy acp exited during {method}" + (f": {err_txt[:500]}" if err_txt else "")
-        if resp.get("error") is not None:
-            err = resp["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            return None, f"agy acp {method} failed: {msg}"
-        return resp.get("result") or {}, None
-
+def _cleanup_agy_state(state_dir, seeded=()):
+    """Unlink OAuth token copies first (even if rmtree hits a locked handle), then remove state_dir."""
+    if not state_dir:
+        return
+    to_unlink = set(seeded)
+    app_dir = os.path.join(state_dir, "state")
     try:
-        _, err = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-        if err:
-            return False, err
-        res, err = rpc(2, "session/new", {"cwd": state_dir, "mcpServers": []})
-        if err:
-            return False, err
-        sid = res.get("sessionId")
-        if not sid:
-            return False, "agy acp session/new returned no sessionId"
-        models_info = res.get("models") or {}
-        target_model = agy_resolve_model(model, models_info.get("availableModels"))
-        if target_model and target_model != models_info.get("currentModelId"):
-            _, err = rpc(3, "session/set_model", {"sessionId": sid, "modelId": target_model})
-            if err:
-                return False, err
-        res, err = rpc(4, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]})
-        if err:
-            return False, err
-        out = "".join(chunks).strip()
-        stop = res.get("stopReason")
-        if stop not in (None, "end_turn", "max_tokens") or not out:
-            err_txt = stderr_text()
-            return False, f"agy acp failed (stopReason={stop}): {err_txt[:500]}"
-        return True, out
-    except TimeoutError:
-        return False, f"agy acp timed out ({timeout}s)"
-    except OSError as e:
-        if timed_out.is_set():
-            return False, f"agy acp timed out ({timeout}s)"
-        err_txt = stderr_text()
-        return False, f"agy acp I/O error ({e})" + (f": {err_txt[:500]}" if err_txt else "")
-    finally:
-        done.set()
-        timer.cancel()
-        timer.join(timeout=5)
+        with os.scandir(app_dir) as it:
+            for entry in it:
+                if entry.name.endswith("-oauth-token"):
+                    to_unlink.add(entry.path)
+    except OSError:
+        pass
+    for path in to_unlink:
         try:
-            p.stdin.close()
+            os.unlink(path)
         except OSError:
             pass
-        terminate_proc(force=False)
+    shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def _sweep_stale_agy_dirs(max_age_s):
+    """Best-effort cleanup of orphaned acp-* dirs left behind by SIGTERM or crashes."""
+    cutoff = time.time() - max_age_s
+    try:
+        with os.scandir(AGY_WORKDIR) as it:
+            entries = list(it)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith("acp-"):
+            continue
         try:
-            p.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            terminate_proc(force=True)
+            if entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                _cleanup_agy_state(entry.path)
+        except OSError:
+            pass
+
+
+def agy_acp(exe, prompt, model, timeout):
+    """One isolated `agy acp` turn: writes state & a minimal no-tools agent to a per-call dir under AGY_WORKDIR, never ~/.gemini/antigravity-cli."""
+    try:
+        os.makedirs(AGY_WORKDIR, mode=0o700, exist_ok=True)
+        _sweep_stale_agy_dirs(max(timeout, LLM_TIMEOUT_S) + 300)
+        state_dir = tempfile.mkdtemp(dir=AGY_WORKDIR, prefix="acp-")
+    except OSError as e:
+        return False, f"cannot prepare agy scratch dir: {e}"
+
+    seeded = []
+    try:
+        try:
+            agent_dir = os.path.join(state_dir, ".agents", "agents", "summarizer")
+            os.makedirs(agent_dir, exist_ok=True)
+            with open(os.path.join(agent_dir, "agent.md"), "w", encoding="utf-8") as f:
+                f.write(AGY_AGENT_MD)
+            _seed_agy_auth(os.path.join(state_dir, "state"), seeded)
+        except OSError as e:
+            return False, f"cannot prepare agy scratch dir: {e}"
+
+        gemini_dir = os.path.relpath(state_dir, HOME)
+        cmd = [exe, "acp", "--agent", "summarizer", "--gemini-dir", gemini_dir, "--app-data-dir", "state", "--include-default-customizations=false", "--disable-telemetry"]
+        popen_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if IS_WIN else {"start_new_session": True}
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=state_dir, **popen_kw)
+        except OSError as e:
+            return False, f"cannot run agy: {e}"
+
+        deadline = time.monotonic() + timeout
+        out_q, err_chunks, chunks = queue.Queue(), [], []
+        timed_out, done, proc_lock = threading.Event(), threading.Event(), threading.Lock()
+        reaped = False
+        timer = t_out = t_err = None
+
+        def terminate_proc(force=False):
+            with proc_lock:
+                if reaped:
+                    return
+                try:
+                    if IS_WIN:
+                        if force:
+                            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=3,
+                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        else:
+                            p.terminate()
+                    else:
+                        os.killpg(p.pid, signal.SIGKILL if force else signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+                    if IS_WIN and force:
+                        try:
+                            p.kill()
+                        except OSError:
+                            pass
+
+        def on_timeout():
+            timed_out.set()
+            terminate_proc(force=False)
+            if not done.wait(3):
+                terminate_proc(force=True)
+
+        def read_stdout():
+            try:
+                for raw in p.stdout:
+                    out_q.put(raw)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
+                out_q.put(None)
+
+        def read_stderr():
+            kept = 0
+            try:
+                while True:
+                    data = p.stderr.read(65536)
+                    if not data:
+                        break
+                    if kept < 65536:
+                        take = data[: 65536 - kept]
+                        err_chunks.append(take)
+                        kept += len(take)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    p.stderr.close()
+                except OSError:
+                    pass
+
+        def stderr_text(wait_s=0.3):
+            if t_err is not None and t_err.is_alive():
+                t_err.join(timeout=wait_s)
+            return b"".join(list(err_chunks)).decode("utf-8", "replace").strip()
+
+        def send(obj):
+            if timed_out.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError()
+            p.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            p.stdin.flush()
+
+        def recv(want_id):
+            while True:
+                rem = deadline - time.monotonic()
+                if timed_out.is_set() or rem <= 0:
+                    raise TimeoutError()
+                try:
+                    raw = out_q.get(timeout=rem)
+                except queue.Empty:
+                    raise TimeoutError()
+                if raw is None:
+                    return None
+                if not raw.strip():
+                    continue
+                try:
+                    msg = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "method" in msg and msg.get("id") is not None:
+                    # server-initiated request (e.g. tool permission): deny so no tool can run and server never hangs
+                    if msg["method"] == "session/request_permission":
+                        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+                    else:
+                        send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+                elif msg.get("method") == "session/update":
+                    upd = (msg.get("params") or {}).get("update") or {}
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        c = upd.get("content") or {}
+                        if c.get("type") == "text":
+                            chunks.append(c.get("text") or "")
+                elif msg.get("id") == want_id:
+                    return msg
+
+        def rpc(req_id, method, params):
+            send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            resp = recv(req_id)
+            if resp is None:
+                if timed_out.is_set():
+                    raise TimeoutError()
+                err_txt = stderr_text()
+                return None, f"agy acp exited during {method}" + (f": {err_txt[:500]}" if err_txt else "")
+            if resp.get("error") is not None:
+                err = resp["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                return None, f"agy acp {method} failed: {msg}"
+            return resp.get("result") or {}, None
+
+        try:
+            timer = threading.Timer(timeout, on_timeout)
+            timer.daemon = True
+            t_out = threading.Thread(target=read_stdout, daemon=True)
+            t_err = threading.Thread(target=read_stderr, daemon=True)
+            timer.start()
+            t_out.start()
+            t_err.start()
+
+            _, err = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            if err:
+                return False, err
+            res, err = rpc(2, "session/new", {"cwd": state_dir, "mcpServers": []})
+            if err:
+                return False, err
+            sid = res.get("sessionId")
+            if not sid:
+                return False, "agy acp session/new returned no sessionId"
+            models_info = res.get("models") or {}
+            target_model = agy_resolve_model(model, models_info.get("availableModels"))
+            if target_model and target_model != models_info.get("currentModelId"):
+                _, err = rpc(3, "session/set_model", {"sessionId": sid, "modelId": target_model})
+                if err:
+                    return False, err
+            res, err = rpc(4, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]})
+            if err:
+                return False, err
+            out = "".join(chunks).strip()
+            stop = res.get("stopReason")
+            if stop not in (None, "end_turn", "max_tokens") or not out:
+                err_txt = stderr_text()
+                return False, f"agy acp failed (stopReason={stop}): {err_txt[:500]}"
+            return True, out
+        except TimeoutError:
+            return False, f"agy acp timed out ({timeout}s)"
+        except OSError as e:
+            if timed_out.is_set():
+                return False, f"agy acp timed out ({timeout}s)"
+            err_txt = stderr_text()
+            return False, f"agy acp I/O error ({e})" + (f": {err_txt[:500]}" if err_txt else "")
+        finally:
+            done.set()
+            if timer is not None:
+                timer.cancel()
+                if timer.ident is not None:
+                    timer.join(timeout=5)
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+            terminate_proc(force=False)
             try:
                 p.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                pass
-        with proc_lock:
-            reaped = p.poll() is not None
-        t_out.join(timeout=0.5)
-        t_err.join(timeout=0.5)
-        shutil.rmtree(state_dir, ignore_errors=True)
+                terminate_proc(force=True)
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            with proc_lock:
+                reaped = p.poll() is not None
+            if t_out is not None and t_out.ident is not None:
+                t_out.join(timeout=0.5)
+            if t_err is not None and t_err.ident is not None:
+                t_err.join(timeout=0.5)
+    finally:
+        _cleanup_agy_state(state_dir, seeded)
 
 
 def split_cmd(cmd_str):
