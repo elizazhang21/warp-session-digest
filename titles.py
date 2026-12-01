@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Make Warp's session list show a one-line summary of what each live Claude Code / agy session is doing.
+"""Make Warp's session list or Ghostty/OSC-0 terminal tabs show a one-line summary of each live Claude Code / agy session.
 
 Run periodically (launchd, see install-titles.sh). Each run finds live sessions, re-summarizes the ones that
-changed (one batched call per tool: `claude -p` for Claude Code, `agy acp` for agy), and pushes the summary to Warp:
-  agy          -> terminal title (OSC 0); Warp lists non-agent terminals by title. When agy-plugin/ is installed,
-                  PreInvocation/Stop hooks flip ●/○ in real time.
-  Claude Code  -> Warp lists it by the `query` of its warp://cli-agent events, not the title. While the session
-                  is busy we send a `prompt_submit` event (keeps status "working", no notification). Idle sessions
-                  can only be relabelled by a `stop` event, which notifies — so that is left to the forked plugin's
-                  Stop hook (claude-plugin/), which reads the summary from STATE.
+changed (one batched call per tool: `claude -p` for Claude Code, `agy acp` for agy), and pushes the summary:
+  agy          -> terminal title (OSC 0); works in Warp, Ghostty, and other OSC-0 terminals. When agy-plugin/ is
+                  installed, PreInvocation/Stop hooks flip ●/○ in real time.
+  Claude Code  -> in Warp: `warp://cli-agent` `prompt_submit` while busy, plus the forked plugin's Stop hook when idle.
+                  in Ghostty / non-Warp terminals (or `--mode osc`): standard OSC 0 title (`●/○ label`).
 """
 import argparse
 import ctypes
@@ -33,6 +31,12 @@ BUSY_WINDOW_S = 60       # fallback when agy-plugin is not installed: busy = tra
 SETTLE_S = 5             # don't relabel a Claude session whose busy/idle status flipped this recently
 TITLE_MAX = 48
 LLM_TIMEOUT_S = 120
+TITLE_MODE = os.environ.get("DIGEST_TITLE_MODE", "auto")  # auto | warp | osc (alias: ghostty)
+WARP_PROC_RE = re.compile(
+    r"(?:^|[/\\])warp(?:\s*preview|\s*dev|preview|dev)?\.app[/\\]contents[/\\]macos[/\\]"
+    r"|(?:^|[/\\])warp(?:-terminal)?(?:\.exe)?(?:\s|$)",
+    re.I,
+)
 
 PROMPT = """Write a label for each AI coding session below: **what** code, feature, or change it is working on, plus its current state.
 Rules: in {lang}, at most 6 words / 40 characters, "<substantive work> · <state>", e.g. "OAuth refresh fix · testing",
@@ -164,6 +168,42 @@ def write_tty(tty, seq):
         return False
 
 
+def normalize_mode(mode):
+    m = (mode or "auto").strip().lower()
+    if m == "ghostty":
+        return "osc"
+    return m if m in ("auto", "warp", "osc") else "auto"
+
+
+def proc_tree():
+    """pid -> (ppid, command) for detecting which terminal hosts each session."""
+    if IS_WIN:
+        return digest._win_proc_snapshot()
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    tree = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            tree[int(parts[0])] = (int(parts[1]), parts[2])
+        except ValueError:
+            continue
+    return tree
+
+
+def is_warp_session(pid, tree):
+    """True if pid descends from a Warp terminal process."""
+    seen, cur = set(), pid
+    while cur in tree and cur > 1 and cur not in seen:
+        seen.add(cur)
+        ppid, cmd = tree[cur]
+        if WARP_PROC_RE.search(cmd or ""):
+            return True
+        cur = ppid
+    return False
+
+
 def warp_prompt_submit(tty, session_id, cwd, query):
     """Same payload Warp's Claude Code plugin sends on UserPromptSubmit (protocol v1)."""
     body = json.dumps({"v": 1, "agent": "claude", "event": "prompt_submit", "session_id": session_id, "cwd": cwd or "",
@@ -246,7 +286,8 @@ def _prune_agy_status(live_agy_ids, now):
             pass
 
 
-def run_once(model, agy_model, dry_run, llm_cmd=""):
+def run_once(model, agy_model, dry_run, llm_cmd="", mode="auto"):
+    mode = normalize_mode(mode)
     state, now = load_state(), time.time()
     sessions = live_sessions()
 
@@ -274,6 +315,8 @@ def run_once(model, agy_model, dry_run, llm_cmd=""):
                 # stamp with the snapshot time, not completion time: a prompt sent during the call must make this stale
                 state[s["key"]] = {**state.get(s["key"], {}), "title": clean(titles[s["key"]]), "size": size, "at": now}
 
+    tree = proc_tree() if mode == "auto" and any(s["key"].startswith("cc:") for s in sessions) else {}
+
     for s in sessions:
         st = state.get(s["key"], {})
         title = st.get("title")
@@ -287,8 +330,20 @@ def run_once(model, agy_model, dry_run, llm_cmd=""):
             else:
                 write_tty(s["tty"], f"\033]0;{label}\007")  # rewrite every run; harmless, survives title resets
             continue
-        # Claude Code: only while busy, only if the summary is newer than the latest prompt, only when it changed.
+        use_warp = mode == "warp" or (mode == "auto" and is_warp_session(s["t"]["pid"], tree))
         status, since_change = cc_status_now(s["t"]["pid"])
+        if not use_warp:
+            if status is not None:
+                busy = status == "busy"
+            else:
+                busy = time.time() - os.path.getmtime(s["path"]) < BUSY_WINDOW_S if os.path.exists(s["path"]) else False
+            label = f"{'●' if busy else '○'} {title}"
+            if dry_run:
+                print(f"{s['tty']}\ttitle\t{label}")
+            else:
+                write_tty(s["tty"], f"\033]0;{label}\007")  # Ghostty / standard OSC-0 terminals
+            continue
+        # Claude Code in Warp: only while busy, only if the summary is newer than the latest prompt, only when it changed.
         prompt_ts, turn_ended = cc_tail(s["path"])
         fresh = st.get("at", 0) > max(prompt_ts, last_prompt_epoch(s["d"]))
         if status != "busy" or since_change < SETTLE_S or not fresh or turn_ended:
@@ -321,6 +376,7 @@ def main():
     ap.add_argument("--llm-cmd-b64", default="", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="print what would be sent, don't write to ttys")
     ap.add_argument("--lang", default="", help="override DIGEST_LANG")
+    ap.add_argument("--mode", default="", choices=("", "auto", "warp", "osc", "ghostty"), help="Claude Code title protocol: auto (default; Warp vs OSC-0), warp, or osc/ghostty (overrides DIGEST_TITLE_MODE)")
     ap.add_argument("--loop", type=float, default=0, help="run continuously every N seconds (used by Windows Scheduled Task)")
     ap.add_argument("--log", default="", help="append stdout/stderr to this log file")
     ap.add_argument("--win-write-pid", type=int, default=0, help=argparse.SUPPRESS)
@@ -340,16 +396,17 @@ def main():
         digest.SUMMARY_LANG = args.lang
 
     llm_cmd = digest.decode_llm_cmd(args.llm_cmd, args.llm_cmd_b64)
+    mode = normalize_mode(args.mode or TITLE_MODE)
     if args.loop > 0:
         _claim_pidfile()
         while True:
             try:
-                run_once(args.model, args.agy_model, args.dry_run, llm_cmd)
+                run_once(args.model, args.agy_model, args.dry_run, llm_cmd, mode=mode)
             except Exception as e:
                 print(f"{time.ctime()} error: {e}", file=sys.stderr)
             time.sleep(args.loop)
     else:
-        run_once(args.model, args.agy_model, args.dry_run, llm_cmd)
+        run_once(args.model, args.agy_model, args.dry_run, llm_cmd, mode=mode)
 
 
 if __name__ == "__main__":
