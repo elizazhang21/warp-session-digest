@@ -1,5 +1,5 @@
 # Install a Windows Scheduled Task that keeps Warp session titles = one-line summaries (runs titles.py every 30s),
-# and swap Warp's official Claude Code plugin for the fork in claude-plugin/.
+# swap Warp's official Claude Code plugin for the fork in claude-plugin/, and install agy-plugin/ for agy.
 # Optional: $env:DIGEST_LANG="Japanese"; $env:DIGEST_LLM_CMD="claude-x -p"; .\install-titles.ps1
 # Uninstall: .\uninstall-titles.ps1
 $ErrorActionPreference = "Stop"
@@ -58,6 +58,21 @@ if ($ClaudeCmd) {
     & claude plugin install warp-digest@warp-session-digest
     try { & claude plugin disable warp@claude-code-warp 2>&1 | Out-Null } catch {}
     Write-Host "Claude Code plugin: warp-digest enabled, warp@claude-code-warp disabled (applies to new sessions; /reload-plugins in open ones)"
+}
+
+$AgyCmd = Get-Command agy -ErrorAction SilentlyContinue
+if ($AgyCmd) {
+    try {
+        $AgyOut = & agy plugin install (Join-Path $Repo "agy-plugin") 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "agy plugin: warp-digest installed (real-time busy/idle titles)"
+        } else {
+            $AgyErr = ($AgyOut | Out-String).Trim()
+            Write-Warning ("agy plugin install failed (exit code $LASTEXITCODE)" + $(if ($AgyErr) { ": $AgyErr" } else { "" }))
+        }
+    } catch {
+        Write-Warning "agy plugin install failed: $_"
+    }
 }
 
 Write-Host "installed Scheduled Task '$TaskName' (log: $LogPath)"

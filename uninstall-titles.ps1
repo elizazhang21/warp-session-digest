@@ -1,4 +1,4 @@
-# Uninstall the Windows Scheduled Task and restore the official Warp Claude Code plugin.
+# Uninstall the Windows Scheduled Task, remove the agy plugin, and restore the official Warp Claude Code plugin.
 $ErrorActionPreference = "Continue"
 
 $TaskName = "WarpSessionDigestTitles"
@@ -18,6 +18,10 @@ if (Test-Path $PidFile) {
 if (Get-Command claude -ErrorAction SilentlyContinue) {
     & claude plugin uninstall warp-digest@warp-session-digest
     & claude plugin enable warp@claude-code-warp 2>$null
+}
+
+if (Get-Command agy -ErrorAction SilentlyContinue) {
+    & agy plugin uninstall warp-digest 2>$null
 }
 
 Write-Host "uninstalled Scheduled Task '$TaskName'"

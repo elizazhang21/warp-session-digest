@@ -1,0 +1,9 @@
+{
+  "name": "warp-digest",
+  "displayName": "Warp Session Digest",
+  "description": "Real-time busy/idle terminal titles for Antigravity CLI sessions.",
+  "logo": "assets/logo.svg",
+  "version": "1.0.0",
+  "author": { "name": "elizazhang21" },
+  "homepage": "https://github.com/elizazhang21/warp-session-digest"
+}
