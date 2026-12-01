@@ -32,9 +32,9 @@ with open(os.environ["PLIST"], "wb") as f:
     plistlib.dump(plist, f)
 PY
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl enable "gui/$(id -u)/$LABEL" 2>/dev/null || true
 # bootout is async; bootstrap fails with EIO while the old job is still registered
 for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
+launchctl enable "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 if command -v claude >/dev/null; then
   claude plugin marketplace add "$REPO" >/dev/null 2>&1 || claude plugin marketplace update warp-session-digest >/dev/null 2>&1 || true

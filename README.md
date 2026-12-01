@@ -26,7 +26,7 @@ Requires macOS or Windows, Python 3.9+, and the CLI of each tool you use: Claude
 
 Summaries are in English by default. For another language, run `DIGEST_LANG=Japanese ./install-titles.sh` and `DIGEST_LANG=Japanese ./install.sh` (or `$env:DIGEST_LANG="Japanese"` before `.\install-titles.ps1` / `.\install.ps1` on Windows), or pass `--lang Japanese` per run. Then remove `~/.cache/warp-session-digest/titles.json` so existing labels are regenerated.
 
-To use a custom summarizer CLI (any command that reads a prompt on stdin and prints the reply on stdout — e.g. a wrapper like `claude-x -p`), set `DIGEST_LLM_CMD` (optional `{model}` placeholder is filled with `--model`; use an absolute path if the binary isn't in `~/.local/bin`, `/opt/homebrew/bin`, or `/usr/local/bin`):
+To use a custom summarizer CLI (any command that reads a prompt on stdin and prints the reply on stdout — e.g. a wrapper like `claude-x -p`), set `DIGEST_LLM_CMD` (optional `{model}` placeholder is filled with `--model`; use an absolute path if the binary isn't in `~/.local/bin`, `~/homebrew/bin`, `/opt/homebrew/bin`, or `/usr/local/bin`):
 
 ```sh
 DIGEST_LLM_CMD="claude-x -p" ./install-titles.sh   # baked into the launchd agent (or $env:DIGEST_LLM_CMD on Windows)

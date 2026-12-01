@@ -22,6 +22,8 @@ llm_cmd = os.environ.get("DIGEST_LLM_CMD", "").strip()
 lang = os.environ.get("DIGEST_LANG", "").strip()
 if extra:
     re.compile(extra)  # fail at install time, not inside Warp
+if any(c in lang for c in '"`$%\r\n'):
+    raise SystemExit(f"unsupported character in DIGEST_LANG: {lang!r}")
 digest_py = os.path.join(repo, "digest.py")
 lang_arg = f' --lang "{lang}"' if lang else ""
 extra_arg = f' --extra-cmds "{extra}"' if extra else ""
