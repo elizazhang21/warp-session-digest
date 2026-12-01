@@ -19,12 +19,14 @@ repo = os.environ["REPO"]
 dst = os.environ["WORKFLOW_DST"]
 extra = os.environ.get("DIGEST_EXTRA_CMDS", "")
 llm_cmd = os.environ.get("DIGEST_LLM_CMD", "").strip()
+lang = os.environ.get("DIGEST_LANG", "").strip()
 if extra:
     re.compile(extra)  # fail at install time, not inside Warp
 digest_py = os.path.join(repo, "digest.py")
+lang_arg = f' --lang "{lang}"' if lang else ""
 extra_arg = f' --extra-cmds "{extra}"' if extra else ""
 llm_arg = f" --llm-cmd-b64 {base64.b64encode(llm_cmd.encode('utf-8')).decode('ascii')}" if llm_cmd else ""
-cmd = f'python3 "{digest_py}"{extra_arg}{llm_arg} --scope {{{{scope}}}}'
+cmd = f'python3 "{digest_py}"{lang_arg}{extra_arg}{llm_arg} --scope {{{{scope}}}}'
 with open(os.path.join(repo, "workflows", "ai-session-digest.yaml"), encoding="utf-8") as fh:
     src = fh.read()
 src = re.sub(r"(?m)^command: .*$", lambda _: "command: " + json.dumps(cmd, ensure_ascii=False), src)

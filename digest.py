@@ -34,7 +34,7 @@ CC_SESSIONS = os.path.join(HOME, ".claude", "sessions")
 CC_PROJECTS = os.path.join(HOME, ".claude", "projects")
 AGY = os.path.join(HOME, ".gemini", "antigravity-cli")
 AGY_TRANSCRIPT = os.path.join(AGY, "brain", "{}", ".system_generated", "logs", "transcript.jsonl")
-AGY_PRINT = re.compile(r"(?:^(\S*[/\\])?agy(\.exe)?\s+acp(\s|$)|\s(-p|--print|--prompt)(=|\s|$))", re.I)  # headless/ACP agy (e.g. our own summarizer), never a terminal session
+AGY_PRINT = re.compile(r"(?:^(\S*[/\\])?(?:agy|antigravity)(\.exe)?(?:\s+\S+)*\s+acp(\s|$)|\s(-p|--print|--prompt)(=|\s|$))", re.I)  # headless/ACP agy (e.g. our own summarizer), never a terminal session
 AGY_WORKDIR = os.path.join(HOME, ".cache", "warp-session-digest", "agy")  # cwd & isolated ACP state parent, so summarizer calls never touch a real workspace or ~/.gemini/antigravity-cli
 
 # Commands worth surfacing in the digest; extend with DIGEST_EXTRA_CMDS (a regex alternation, e.g. "mycli deploy|ship\.sh").
@@ -402,13 +402,13 @@ def agy_own_convs(win_owners=None):
         owners = win_owners if win_owners is not None else _win_agy_lock_owners()
         for pid in ancestors():
             exe = (snap.get(pid) or (0, ""))[1]
-            if re.match(r"agy(\.exe)?$", exe, re.I):
+            if re.match(r"(?:agy|antigravity)(\.exe)?$", exe, re.I):
                 own.update(owners.get(pid, []))
         return own
     out = subprocess.run(["ps", "-o", "pid=,command=", "-p", ",".join(map(str, ancestors()))], capture_output=True, text=True).stdout
     for line in out.splitlines():
         pid, _, cmd = line.strip().partition(" ")
-        if re.match(r"(\S*/)?agy(\s|$)", cmd.strip()):
+        if re.match(r"(\S*/)?(?:agy|antigravity)(\s|$)", cmd.strip()):
             own.update(agy_open_convs(pid))
     return own
 
@@ -430,7 +430,7 @@ def agy_targets(scope_since, live, procs):
     # live: each agy process on a tty holds brain/<conversationId> dirs (or presence/<cid>.lock on Windows).
     targets, seen = [], set()
     for pid, (tty, _, cmd) in procs.items():
-        if tty in NO_TTY or not re.match(r"(\S*[/\\])?agy(\.exe)?(\s|$)", cmd, re.I) or AGY_PRINT.search(cmd) or pid in ancestors():
+        if tty in NO_TTY or not re.match(r"(\S*[/\\])?(?:agy|antigravity)(\.exe)?(\s|$)", cmd, re.I) or AGY_PRINT.search(cmd) or pid in ancestors():
             continue
         convs = win_owners.get(pid, []) if IS_WIN else agy_open_convs(pid)
         for cid in convs:
@@ -504,7 +504,7 @@ def find_bin(name):
     if IS_WIN:
         candidates += [os.path.join(HOME, ".local", "bin", f"{name}{ext}") for ext in (".exe", ".cmd")]
     else:
-        candidates += [os.path.join(HOME, ".local", "bin", name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
+        candidates += [os.path.join(HOME, ".local", "bin", name), os.path.join(HOME, "homebrew", "bin", name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
     for p in candidates:
         if p and os.path.isfile(p) and (IS_WIN or os.access(p, os.X_OK)):
             return p
@@ -964,6 +964,8 @@ def custom_llm(cmd_str, prompt, model, timeout):
     kw = {"cwd": AGY_WORKDIR}
     if IS_WIN:
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kw["start_new_session"] = True
     try:
         os.makedirs(AGY_WORKDIR, exist_ok=True)
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **kw)
@@ -1110,8 +1112,13 @@ def main():
     ap.add_argument("--model", default="sonnet", help="model when claude writes the report, and {model} placeholder in --llm-cmd (default sonnet)")
     ap.add_argument("--agy-model", help="model when agy writes the report (default: agy's configured model; see `agy models`)")
     ap.add_argument("--tool", choices=["all", "claude", "agy"], default="all")
+    ap.add_argument("--lang", default="", help="override DIGEST_LANG")
     ap.add_argument("--extra-cmds", default="", help="extra notable-command regex alternation (alternative to DIGEST_EXTRA_CMDS)")
     args = ap.parse_args()
+
+    if args.lang:
+        global SUMMARY_LANG
+        SUMMARY_LANG = args.lang
 
     if args.extra_cmds:
         global NOTABLE_CMD
