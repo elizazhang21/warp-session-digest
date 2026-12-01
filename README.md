@@ -1,6 +1,6 @@
 # warp-session-digest
 
-Make Warp's session list say what each AI coding session (Claude Code, agy / Antigravity CLI) is actually doing, instead of its last prompt. Also includes an on-demand report across all sessions.
+Make Warp's session list — or Ghostty / OSC-0 terminal tabs — say what each AI coding session (Claude Code, agy / Antigravity CLI) is actually doing, instead of its last prompt. Also includes an on-demand report across all sessions.
 
 ## Install
 
@@ -38,13 +38,19 @@ python3 digest.py --llm-cmd "claude-x -p"          # or pass per run
 
 `install-titles.sh` installs a launchd agent that runs `titles.py` every 30s. Each run finds live sessions, re-summarizes the ones that changed (one batched call per tool: `claude -p --model haiku` for Claude Code, `agy acp` auto-picking the lightest available model for agy; change with `--model` / `--agy-model`) and caches the labels in `~/.cache/warp-session-digest/titles.json`.
 
-How the label reaches Warp depends on the tool:
+How the label reaches the terminal depends on the tool and terminal:
 
-| Session | Warp shows | How it's set |
+| Session | Terminal shows | How it's set |
 |---|---|---|
-| agy | the terminal title | `agy-plugin/` (`PreInvocation` / `Stop` hooks) flips OSC 0 between `● label` (busy) and `○ label` (idle) immediately; `titles.py` refreshes the summary every 30s (falling back to transcript mtime if the plugin isn't installed) |
-| Claude Code, busy | the `query` of its latest `warp://cli-agent` event | `titles.py` sends a `prompt_submit` event with the label (no notification, status stays "working") |
-| Claude Code, idle | same | the forked Warp plugin's Stop hook puts the label in the completion notification, if the label is newer than the last prompt |
+| agy (Warp or Ghostty) | the terminal / tab title | `agy-plugin/` (`PreInvocation` / `Stop` hooks) flips OSC 0 between `● label` (busy) and `○ label` (idle) immediately; `titles.py` refreshes the summary every 30s (falling back to transcript mtime if the plugin isn't installed) |
+| Claude Code in Ghostty (or non-Warp OSC-0 terminals) | the tab / window title | `titles.py` auto-detects non-Warp terminals and writes OSC 0 (`● label` / `○ label`); the plugin updates the title immediately on prompt/stop |
+| Claude Code in Warp, busy | the `query` of its latest `warp://cli-agent` event | `titles.py` sends a `prompt_submit` event with the label (no notification, status stays "working") |
+| Claude Code in Warp, idle | same | the forked Warp plugin's Stop hook puts the label in the completion notification, if the label is newer than the last prompt |
+
+### Ghostty tips
+
+- **Keep Claude Code from overwriting tab titles**: add `export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` to your shell config (`~/.zshrc` / `~/.bashrc`).
+- **Override terminal detection**: `titles.py` auto-detects Warp vs Ghostty / OSC-0 terminals via the process tree (`--mode auto`). Pass `--mode osc` (or set `DIGEST_TITLE_MODE=osc` before `./install-titles.sh`) to force OSC 0 titles everywhere (useful for tmux or remote SSH sessions). For non-Ghostty OSC-0 terminals (iTerm2, WezTerm, tmux), also add `export DIGEST_TITLE_MODE=osc` to your shell config so the Claude Code plugin hooks emit OSC 0 titles immediately.
 
 The plugin in `claude-plugin/` is a fork of [warpdotdev/claude-code-warp](https://github.com/warpdotdev/claude-code-warp) 2.4.0 (MIT); only `scripts/on-stop.sh` is changed. The installer replaces the official `warp@claude-code-warp` plugin with `warp-digest@warp-session-digest` (already-open Claude Code sessions need `/reload-plugins`) and, when `agy` is installed, installs `agy-plugin/` as `warp-digest` via `agy plugin install` (uses standard `OSC 0` rather than `warp://cli-agent`, so agy sessions keep their native appearance instead of showing a Claude icon).
 

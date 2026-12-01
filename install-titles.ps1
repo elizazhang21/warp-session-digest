@@ -8,6 +8,10 @@ $Repo = $PSScriptRoot
 $TaskName = "WarpSessionDigestTitles"
 $Lang = if ($env:DIGEST_LANG) { $env:DIGEST_LANG } else { "English" }
 $LlmCmd = if ($env:DIGEST_LLM_CMD) { $env:DIGEST_LLM_CMD.Trim() } else { "" }
+$TitleMode = if ($env:DIGEST_TITLE_MODE) { $env:DIGEST_TITLE_MODE.Trim().ToLowerInvariant() } else { "" }
+if ($TitleMode -and $TitleMode -notin @("auto", "warp", "osc", "ghostty")) {
+    throw "Invalid DIGEST_TITLE_MODE '$($env:DIGEST_TITLE_MODE)' (expected: auto, warp, osc, or ghostty)."
+}
 $CacheDir = Join-Path $env:USERPROFILE ".cache\warp-session-digest"
 $LogPath = Join-Path $CacheDir "titles.log"
 $PidFile = Join-Path $CacheDir "titles.pid"
@@ -35,6 +39,9 @@ $Args = "`"$TitlesPy`" --loop 30 --lang `"$Lang`" --log `"$LogPath`""
 if ($LlmCmd) {
     $LlmB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($LlmCmd))
     $Args += " --llm-cmd-b64 $LlmB64"
+}
+if ($TitleMode) {
+    $Args += " --mode $TitleMode"
 }
 $Action = New-ScheduledTaskAction -Execute $PyExe -Argument $Args -WorkingDirectory $Repo
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME

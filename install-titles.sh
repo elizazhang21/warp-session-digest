@@ -20,6 +20,9 @@ env = {
 llm_cmd = os.environ.get("DIGEST_LLM_CMD", "").strip()
 if llm_cmd:
     env["DIGEST_LLM_CMD"] = llm_cmd
+title_mode = os.environ.get("DIGEST_TITLE_MODE", "").strip()
+if title_mode:
+    env["DIGEST_TITLE_MODE"] = title_mode
 plist = {
     "Label": os.environ["LABEL"],
     "ProgramArguments": [os.environ["PY"], os.path.join(os.environ["REPO"], "titles.py")],

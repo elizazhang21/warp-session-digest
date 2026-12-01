@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Cross-platform Claude Code hook runner for Warp notifications + session-digest labels.
+"""Cross-platform Claude Code hook runner for Warp notifications + session-digest labels
+(and OSC 0 terminal titles in Ghostty / non-Warp terminals).
 
 Replaces the bash + jq hook scripts so hooks work identically on macOS, Linux, and Windows
 without requiring jq or shell file associations.
@@ -27,9 +28,17 @@ NOISE_RE = re.compile(
 STATE_FILE = os.environ.get("WARP_DIGEST_STATE") or os.path.join(
     os.path.expanduser("~"), ".cache", "warp-session-digest", "titles.json"
 )
+TITLE_MAX = 48
 
 
-def should_use_structured():
+def is_ghostty():
+    return (
+        os.environ.get("TERM_PROGRAM", "").lower() == "ghostty"
+        or bool(os.environ.get("GHOSTTY_RESOURCES_DIR") or os.environ.get("GHOSTTY_SURFACE_ID"))
+    )
+
+
+def _has_warp_structured_env():
     if not os.environ.get("WARP_CLI_AGENT_PROTOCOL_VERSION"):
         return False
     client_ver = os.environ.get("WARP_CLIENT_VERSION", "")
@@ -43,6 +52,41 @@ def should_use_structured():
     if threshold and not (client_ver > threshold):
         return False
     return True
+
+
+def should_use_structured():
+    mode = os.environ.get("DIGEST_TITLE_MODE", "").strip().lower()
+    if mode in ("osc", "ghostty"):
+        return False
+    if mode != "warp" and is_ghostty():
+        return False
+    return _has_warp_structured_env()
+
+
+def should_use_osc():
+    mode = os.environ.get("DIGEST_TITLE_MODE", "").strip().lower()
+    if mode in ("osc", "ghostty"):
+        return True
+    if mode == "warp":
+        return False
+    if is_ghostty():
+        return True
+    return False
+
+
+def clean_osc(text, limit=None):
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text or "").replace(";", ",").strip()
+    s = re.sub(r"\s+", " ", s)
+    if limit and len(s) > limit:
+        return s[: limit - 1] + "…"
+    return s
+
+
+def osc_title_seq(label, busy=False):
+    cleaned = clean_osc(label, TITLE_MAX)
+    if not cleaned:
+        return ""
+    return f"\033]0;{'●' if busy else '○'} {cleaned}\007"
 
 
 def parse_version(raw):
@@ -229,30 +273,47 @@ def detect_cc_version():
 
 
 def handle_session_start(data):
-    if not should_use_structured():
+    if should_use_structured():
+        detect_cc_version()
+        plugin_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude-plugin", "plugin.json")
+        try:
+            with open(plugin_json, encoding="utf-8") as fh:
+                plugin_version = json.load(fh).get("version") or "unknown"
+        except (OSError, ValueError):
+            plugin_version = "unknown"
+        body = build_payload(data, "session_start", plugin_version=plugin_version)
+        warp_notify("warp://cli-agent", body)
         return
-    detect_cc_version()
-    plugin_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude-plugin", "plugin.json")
-    try:
-        with open(plugin_json, encoding="utf-8") as fh:
-            plugin_version = json.load(fh).get("version") or "unknown"
-    except (OSError, ValueError):
-        plugin_version = "unknown"
-    body = build_payload(data, "session_start", plugin_version=plugin_version)
-    warp_notify("warp://cli-agent", body)
+    if should_use_osc():
+        detect_cc_version()
+        summary = cached_summary(data.get("session_id") or "")
+        if summary:
+            emit_terminal_sequence(osc_title_seq(summary, busy=False))
 
 
 def handle_stop(data):
-    if not should_use_structured() or data.get("stop_hook_active") is True:
+    if data.get("stop_hook_active") is True:
         return
+    structured = should_use_structured()
+    osc = should_use_osc()
+    if not structured and not osc:
+        return
+    session_id = data.get("session_id") or ""
     transcript_path = data.get("transcript_path") or ""
+    if osc:
+        label = cached_summary(session_id)
+        if not label and transcript_path and os.path.isfile(transcript_path):
+            time.sleep(0.3)
+            _, query, _ = transcript_facts(transcript_path)
+            label = truncate(query, 200)
+        emit_terminal_sequence(osc_title_seq(label, busy=False))
+        return
     time.sleep(0.3)
-    query, response = "", ""
+    last_ts, query, response = None, "", ""
     if transcript_path and os.path.isfile(transcript_path):
         last_ts, query, response = transcript_facts(transcript_path)
         query = truncate(query, 200)
         response = truncate(response, 200)
-        session_id = data.get("session_id") or ""
         if last_ts is not None:
             summary = cached_summary(session_id, last_ts)
             if summary:
@@ -294,12 +355,25 @@ def handle_permission_request(data):
 
 
 def handle_prompt_submit(data):
-    if not should_use_structured():
+    structured = should_use_structured()
+    osc = should_use_osc()
+    if not structured and not osc:
         return
     query = data.get("prompt") or ""
+    session_id = data.get("session_id") or ""
+    transcript_path = data.get("transcript_path") or ""
+    if osc:
+        label = cached_summary(session_id)
+        if not label:
+            if is_noise_prompt(query):
+                _, last_text, _ = transcript_facts(transcript_path)
+                label = last_text or readable_prompt(query)
+            else:
+                label = readable_prompt(query)
+        if label:
+            emit_terminal_sequence(osc_title_seq(label, busy=True))
+        return
     if is_noise_prompt(query):
-        session_id = data.get("session_id") or ""
-        transcript_path = data.get("transcript_path") or ""
         last_ts, last_text, _ = transcript_facts(transcript_path)
         label = cached_summary(session_id, last_ts) if last_ts is not None else ""
         if not label:
@@ -321,11 +395,21 @@ def handle_post_tool_use(data):
 
 
 def handle_stop_failure(data):
-    if not should_use_structured():
+    structured = should_use_structured()
+    osc = should_use_osc()
+    if not structured and not osc:
+        return
+    session_id = data.get("session_id") or ""
+    transcript_path = data.get("transcript_path") or ""
+    if osc:
+        label = cached_summary(session_id)
+        if not label:
+            _, query, _ = transcript_facts(transcript_path)
+            label = truncate(query, 200)
+        emit_terminal_sequence(osc_title_seq(label, busy=False))
         return
     error_type = data.get("error") or ""
     error_message = data.get("last_assistant_message") or ""
-    transcript_path = data.get("transcript_path") or ""
     _, query, _ = transcript_facts(transcript_path)
     query = truncate(query, 200)
     body = build_payload(
