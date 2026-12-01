@@ -60,17 +60,34 @@ def cached_summary(conversation_id):
     return ""
 
 
+def has_presence_lock(conversation_id):
+    """Interactive CLI conversations hold presence/<cid>.lock; subagents and headless runs do not."""
+    return bool(conversation_id) and os.path.exists(os.path.join(AGY_PRESENCE, f"{conversation_id}.lock"))
+
+
+def read_status(conversation_id):
+    st_path = os.path.join(STATUS_DIR, f"{conversation_id}.json")
+    try:
+        with open(st_path, encoding="utf-8", errors="replace") as fh:
+            st = json.load(fh)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def inspect_transcript(transcript_path, tail_bytes=256 * 1024, head_bytes=64 * 1024):
     """Return (is_human_conv, last_prompt_text).
 
     Subagent transcripts have no USER_INPUT with source == USER_EXPLICIT.
+    Returns (False, "") when the transcript is missing/empty so subagents
+    cannot slip through before their first flush.
     """
     if not transcript_path or not os.path.isfile(transcript_path):
-        return True, ""
+        return False, ""
     try:
         size = os.path.getsize(transcript_path)
         if size == 0:
-            return True, ""
+            return False, ""
         with open(transcript_path, "rb") as fh:
             if size > tail_bytes:
                 fh.seek(size - tail_bytes)
@@ -78,7 +95,7 @@ def inspect_transcript(transcript_path, tail_bytes=256 * 1024, head_bytes=64 * 1
             else:
                 tail_lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return True, ""
+        return False, ""
 
     found_human = False
     for line in reversed(tail_lines):
@@ -118,19 +135,6 @@ def project_name(data):
         if isinstance(ws, list) and ws:
             cwd = str(ws[0] or "")
     return os.path.basename(os.path.normpath(cwd)) if cwd else ""
-
-
-def resolve_text(data, conversation_id, fallback_prompt=""):
-    # Keep showing the cached digest summary while busy/idle transitions happen;
-    # titles.py refreshes the summary on its next 30s tick. Only fall back to
-    # raw prompt text before a conversation has any summary yet.
-    summary = cached_summary(conversation_id)
-    if summary:
-        return summary
-    prompt = strip_tags(data.get("lastUserInput") or "") or fallback_prompt
-    if prompt:
-        return prompt
-    return project_name(data) or "agy"
 
 
 def _win_proc_snapshot():
@@ -288,14 +292,16 @@ def write_status(conversation_id, status, pid):
 
 
 def handle_event(event, data):
+    if event not in ("PreInvocation", "Stop"):
+        return
+    if event == "Stop" and data.get("fullyIdle") is False:
+        return
+
     cid = (data.get("conversationId") or "").strip()
     transcript_path = data.get("transcriptPath") or ""
     norm_tp = transcript_path.replace("\\", "/")
-    # Only act on main Antigravity CLI conversations (skip Desktop/IDE and subagent transcripts).
-    if not cid or f"/antigravity-cli/brain/{cid}/" not in norm_tp:
-        return
-    is_human, fallback_prompt = inspect_transcript(transcript_path)
-    if not is_human:
+    # Only act on main Antigravity CLI conversations (skip Desktop/IDE, subagents, and headless runs).
+    if not cid or f"/antigravity-cli/brain/{cid}/" not in norm_tp or not has_presence_lock(cid):
         return
 
     target = find_cli_target(cid)
@@ -304,14 +310,29 @@ def handle_event(event, data):
     agy_pid, tty_spec = target
 
     if event == "PreInvocation":
-        write_status(cid, "busy", agy_pid)
-        text = resolve_text(data, cid, fallback_prompt)
-        emit_tty(tty_spec, f"\033]0;● {clean_osc(text, TITLE_MAX)}\007")
-    elif event == "Stop":
-        if data.get("fullyIdle") is False:
+        # Fast-path subsequent tool-loop invocations in the same busy turn to avoid per-step I/O.
+        st = read_status(cid)
+        try:
+            updated_at = float(st.get("updatedAt") or 0)
+        except (ValueError, TypeError):
+            updated_at = 0.0
+        if st.get("status") == "busy" and st.get("pid") == agy_pid and time.time() - updated_at < 300:
             return
+
+    summary = cached_summary(cid)
+    prompt = strip_tags(data.get("lastUserInput") or "")
+    fallback_prompt = ""
+    if not summary and not prompt:
+        is_human, fallback_prompt = inspect_transcript(transcript_path)
+        if not is_human and os.path.isfile(transcript_path) and os.path.getsize(transcript_path) > 0:
+            return
+
+    text = summary or prompt or fallback_prompt or project_name(data) or "agy"
+    if event == "PreInvocation":
+        write_status(cid, "busy", agy_pid)
+        emit_tty(tty_spec, f"\033]0;● {clean_osc(text, TITLE_MAX)}\007")
+    else:
         write_status(cid, "idle", agy_pid)
-        text = resolve_text(data, cid, fallback_prompt)
         emit_tty(tty_spec, f"\033]0;○ {clean_osc(text, TITLE_MAX)}\007")
 
 

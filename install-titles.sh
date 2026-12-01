@@ -44,10 +44,10 @@ if command -v claude >/dev/null; then
   echo "Claude Code plugin: warp-digest enabled, warp@claude-code-warp disabled (applies to new sessions; /reload-plugins in open ones)"
 fi
 if command -v agy >/dev/null; then
-  if agy plugin install "$REPO/agy-plugin" >/dev/null 2>&1; then
+  if agy_err="$(agy plugin install "$REPO/agy-plugin" 2>&1 >/dev/null)"; then
     echo "agy plugin: warp-digest installed (real-time busy/idle titles)"
   else
-    echo "warning: agy plugin install failed" >&2
+    echo "warning: agy plugin install failed${agy_err:+: $agy_err}" >&2
   fi
 fi
 echo "installed $PLIST (log: $LOG)"

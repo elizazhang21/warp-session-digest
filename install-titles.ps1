@@ -63,11 +63,12 @@ if ($ClaudeCmd) {
 $AgyCmd = Get-Command agy -ErrorAction SilentlyContinue
 if ($AgyCmd) {
     try {
-        & agy plugin install (Join-Path $Repo "agy-plugin") 2>&1 | Out-Null
+        $AgyOut = & agy plugin install (Join-Path $Repo "agy-plugin") 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-Host "agy plugin: warp-digest installed (real-time busy/idle titles)"
         } else {
-            Write-Warning "agy plugin install failed (exit code $LASTEXITCODE)"
+            $AgyErr = ($AgyOut | Out-String).Trim()
+            Write-Warning ("agy plugin install failed (exit code $LASTEXITCODE)" + $(if ($AgyErr) { ": $AgyErr" } else { "" }))
         }
     } catch {
         Write-Warning "agy plugin install failed: $_"
