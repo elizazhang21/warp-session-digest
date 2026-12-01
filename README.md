@@ -50,7 +50,7 @@ How the label reaches the terminal depends on the tool and terminal:
 ### Ghostty tips
 
 - **Keep Claude Code from overwriting tab titles**: add `export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` to your shell config (`~/.zshrc` / `~/.bashrc`).
-- **Override terminal detection**: `titles.py` auto-detects Warp vs Ghostty / OSC-0 terminals via the process tree (`--mode auto`). Pass `--mode osc` (or set `DIGEST_TITLE_MODE=osc` before `./install-titles.sh`) to force OSC 0 titles everywhere (useful for tmux or remote SSH sessions).
+- **Override terminal detection**: `titles.py` auto-detects Warp vs Ghostty / OSC-0 terminals via the process tree (`--mode auto`). Pass `--mode osc` (or set `DIGEST_TITLE_MODE=osc` before `./install-titles.sh`) to force OSC 0 titles everywhere (useful for tmux or remote SSH sessions). For non-Ghostty OSC-0 terminals (iTerm2, WezTerm, tmux), also add `export DIGEST_TITLE_MODE=osc` to your shell config so the Claude Code plugin hooks emit OSC 0 titles immediately.
 
 The plugin in `claude-plugin/` is a fork of [warpdotdev/claude-code-warp](https://github.com/warpdotdev/claude-code-warp) 2.4.0 (MIT); only `scripts/on-stop.sh` is changed. The installer replaces the official `warp@claude-code-warp` plugin with `warp-digest@warp-session-digest` (already-open Claude Code sessions need `/reload-plugins`) and, when `agy` is installed, installs `agy-plugin/` as `warp-digest` via `agy plugin install` (uses standard `OSC 0` rather than `warp://cli-agent`, so agy sessions keep their native appearance instead of showing a Claude icon).
 

@@ -31,7 +31,14 @@ STATE_FILE = os.environ.get("WARP_DIGEST_STATE") or os.path.join(
 TITLE_MAX = 48
 
 
-def should_use_structured():
+def is_ghostty():
+    return (
+        os.environ.get("TERM_PROGRAM", "").lower() == "ghostty"
+        or bool(os.environ.get("GHOSTTY_RESOURCES_DIR") or os.environ.get("GHOSTTY_SURFACE_ID"))
+    )
+
+
+def _has_warp_structured_env():
     if not os.environ.get("WARP_CLI_AGENT_PROTOCOL_VERSION"):
         return False
     client_ver = os.environ.get("WARP_CLIENT_VERSION", "")
@@ -47,22 +54,24 @@ def should_use_structured():
     return True
 
 
-def is_ghostty():
-    return (
-        os.environ.get("TERM_PROGRAM", "").lower() == "ghostty"
-        or bool(os.environ.get("GHOSTTY_RESOURCES_DIR") or os.environ.get("GHOSTTY_SURFACE_ID"))
-    )
+def should_use_structured():
+    mode = os.environ.get("DIGEST_TITLE_MODE", "").strip().lower()
+    if mode in ("osc", "ghostty"):
+        return False
+    if mode != "warp" and is_ghostty():
+        return False
+    return _has_warp_structured_env()
 
 
 def should_use_osc():
-    if should_use_structured():
-        return False
     mode = os.environ.get("DIGEST_TITLE_MODE", "").strip().lower()
     if mode in ("osc", "ghostty"):
         return True
     if mode == "warp":
         return False
-    return is_ghostty()
+    if is_ghostty():
+        return True
+    return False
 
 
 def clean_osc(text, limit=None):
@@ -289,9 +298,17 @@ def handle_stop(data):
     osc = should_use_osc()
     if not structured and not osc:
         return
-    transcript_path = data.get("transcript_path") or ""
-    time.sleep(0.3)
     session_id = data.get("session_id") or ""
+    transcript_path = data.get("transcript_path") or ""
+    if osc:
+        label = cached_summary(session_id)
+        if not label and transcript_path and os.path.isfile(transcript_path):
+            time.sleep(0.3)
+            _, query, _ = transcript_facts(transcript_path)
+            label = truncate(query, 200)
+        emit_terminal_sequence(osc_title_seq(label, busy=False))
+        return
+    time.sleep(0.3)
     last_ts, query, response = None, "", ""
     if transcript_path and os.path.isfile(transcript_path):
         last_ts, query, response = transcript_facts(transcript_path)
@@ -301,10 +318,6 @@ def handle_stop(data):
             summary = cached_summary(session_id, last_ts)
             if summary:
                 query = summary
-    if osc:
-        label = cached_summary(session_id, last_ts or 0.0) or cached_summary(session_id) or query
-        emit_terminal_sequence(osc_title_seq(label, busy=False))
-        return
     bg_count = len(data.get("background_tasks") or [])
     cron_count = len(data.get("session_crons") or [])
     body = build_payload(
@@ -386,15 +399,19 @@ def handle_stop_failure(data):
     osc = should_use_osc()
     if not structured and not osc:
         return
-    error_type = data.get("error") or ""
-    error_message = data.get("last_assistant_message") or ""
+    session_id = data.get("session_id") or ""
     transcript_path = data.get("transcript_path") or ""
-    _, query, _ = transcript_facts(transcript_path)
-    query = truncate(query, 200)
     if osc:
-        label = cached_summary(data.get("session_id") or "") or query
+        label = cached_summary(session_id)
+        if not label:
+            _, query, _ = transcript_facts(transcript_path)
+            label = truncate(query, 200)
         emit_terminal_sequence(osc_title_seq(label, busy=False))
         return
+    error_type = data.get("error") or ""
+    error_message = data.get("last_assistant_message") or ""
+    _, query, _ = transcript_facts(transcript_path)
+    query = truncate(query, 200)
     body = build_payload(
         data,
         "stop_failure",

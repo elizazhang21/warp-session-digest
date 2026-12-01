@@ -33,8 +33,8 @@ TITLE_MAX = 48
 LLM_TIMEOUT_S = 120
 TITLE_MODE = os.environ.get("DIGEST_TITLE_MODE", "auto")  # auto | warp | osc (alias: ghostty)
 WARP_PROC_RE = re.compile(
-    r"(?:^|[/\\])warp(?:\s*preview|\s*dev|preview|dev)?\.app[/\\]contents[/\\]macos[/\\]"
-    r"|(?:^|[/\\])warp(?:-terminal)?(?:\.exe)?(?:\s|$)",
+    r"^(?:(?:/[^/\s]+)+/warp(?:\s*preview|\s*dev|preview|dev)?\.app/contents/macos/\S+"
+    r"|(?:\S*[/\\])?warp(?:-terminal)?(?:\.exe)?)(?:\s|$)",
     re.I,
 )
 
@@ -193,12 +193,14 @@ def proc_tree():
 
 
 def is_warp_session(pid, tree):
-    """True if pid descends from a Warp terminal process."""
-    seen, cur = set(), pid
+    """True if an ancestor of pid is a Warp terminal process."""
+    if pid not in tree:
+        return False
+    seen, cur = {pid}, tree[pid][0]
     while cur in tree and cur > 1 and cur not in seen:
         seen.add(cur)
         ppid, cmd = tree[cur]
-        if WARP_PROC_RE.search(cmd or ""):
+        if WARP_PROC_RE.match((cmd or "").strip()):
             return True
         cur = ppid
     return False
@@ -376,7 +378,7 @@ def main():
     ap.add_argument("--llm-cmd-b64", default="", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="print what would be sent, don't write to ttys")
     ap.add_argument("--lang", default="", help="override DIGEST_LANG")
-    ap.add_argument("--mode", default="", choices=("", "auto", "warp", "osc", "ghostty"), help="Claude Code title protocol: auto (default; Warp vs OSC-0), warp, or osc/ghostty (overrides DIGEST_TITLE_MODE)")
+    ap.add_argument("--mode", default="", type=str.lower, choices=("", "auto", "warp", "osc", "ghostty"), help="Claude Code title protocol: auto (default; Warp vs OSC-0), warp, or osc/ghostty (overrides DIGEST_TITLE_MODE)")
     ap.add_argument("--loop", type=float, default=0, help="run continuously every N seconds (used by Windows Scheduled Task)")
     ap.add_argument("--log", default="", help="append stdout/stderr to this log file")
     ap.add_argument("--win-write-pid", type=int, default=0, help=argparse.SUPPRESS)
