@@ -42,11 +42,11 @@ How the label reaches Warp depends on the tool:
 
 | Session | Warp shows | How it's set |
 |---|---|---|
-| agy | the terminal title | `agy-plugin/` (`PreInvocation` / `Stop` hooks) flips OSC 0 between `● label` (busy) and `○ label` (idle) immediately and sends a Warp OSC 777 completion notification; `titles.py` refreshes the summary every 30s (falling back to transcript mtime if the plugin isn't installed) |
+| agy | the terminal title | `agy-plugin/` (`PreInvocation` / `Stop` hooks) flips OSC 0 between `● label` (busy) and `○ label` (idle) immediately; `titles.py` refreshes the summary every 30s (falling back to transcript mtime if the plugin isn't installed) |
 | Claude Code, busy | the `query` of its latest `warp://cli-agent` event | `titles.py` sends a `prompt_submit` event with the label (no notification, status stays "working") |
 | Claude Code, idle | same | the forked Warp plugin's Stop hook puts the label in the completion notification, if the label is newer than the last prompt |
 
-The plugin in `claude-plugin/` is a fork of [warpdotdev/claude-code-warp](https://github.com/warpdotdev/claude-code-warp) 2.4.0 (MIT); only `scripts/on-stop.sh` is changed. The installer replaces the official `warp@claude-code-warp` plugin with `warp-digest@warp-session-digest` (already-open Claude Code sessions need `/reload-plugins`) and, when `agy` is installed, installs `agy-plugin/` as `warp-digest` via `agy plugin install` (uses standard `OSC 0` + `OSC 777` rather than `warp://cli-agent`, so agy sessions keep their native appearance instead of showing a Claude icon).
+The plugin in `claude-plugin/` is a fork of [warpdotdev/claude-code-warp](https://github.com/warpdotdev/claude-code-warp) 2.4.0 (MIT); only `scripts/on-stop.sh` is changed. The installer replaces the official `warp@claude-code-warp` plugin with `warp-digest@warp-session-digest` (already-open Claude Code sessions need `/reload-plugins`) and, when `agy` is installed, installs `agy-plugin/` as `warp-digest` via `agy plugin install` (uses standard `OSC 0` rather than `warp://cli-agent`, so agy sessions keep their native appearance instead of showing a Claude icon).
 
 A new prompt shows as-is first; the label replaces it once a fresh summary is ready (usually within a minute). Turns shorter than that end with the prompt as the label.
 

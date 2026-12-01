@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-platform Antigravity CLI hook for real-time Warp session titles and notifications.
+"""Cross-platform Antigravity CLI hook for real-time busy/idle terminal titles.
 
 Runs on PreInvocation and Stop (see hooks.json):
   PreInvocation -> records status="busy", immediately sets terminal title (OSC 0) to `● <summary or prompt>`.
-  Stop          -> when fullyIdle is true, records status="idle", sets terminal title to `○ <summary or prompt>`,
-                   and emits a standard OSC 777 Warp completion notification (without masquerading as Claude Code).
+  Stop          -> when fullyIdle is true, records status="idle" and sets terminal title to `○ <summary or prompt>`.
 """
 import ctypes
 import datetime as dt
@@ -26,7 +25,6 @@ STATUS_DIR = os.environ.get("WARP_DIGEST_AGY_STATUS_DIR") or os.path.join(
 )
 AGY_PRESENCE = os.path.join(HOME, ".gemini", "antigravity-cli", "presence")
 TITLE_MAX = 48
-NOTIFY_MAX = 120
 NO_TTY = ("??", "?", "-", "")
 AGY_BIN = r"(?:agy|antigravity)"
 AGY_EXE_RE = re.compile(rf"^(?:\S*[/\\])?{AGY_BIN}(?:\.exe)?(?:\s|$)", re.I)
@@ -303,17 +301,6 @@ def write_status(conversation_id, status, pid):
         raise
 
 
-def is_warp_terminal():
-    if os.environ.get("WARP_DIGEST_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
-        return False
-    return bool(
-        os.environ.get("TERM_PROGRAM") == "WarpTerminal"
-        or os.environ.get("WARP_IS_LOCAL_SHELL_SESSION")
-        or os.environ.get("WARP_CLIENT_VERSION")
-        or os.environ.get("WARP_TERMINAL_SESSION_UUID")
-    )
-
-
 def handle_event(event, data):
     cid = (data.get("conversationId") or "").strip()
     transcript_path = data.get("transcriptPath") or ""
@@ -339,13 +326,7 @@ def handle_event(event, data):
             return
         write_status(cid, "idle", agy_pid)
         text = resolve_text(data, cid, last_prompt_ts, fallback_prompt)
-        seq = f"\033]0;○ {clean_osc(text, TITLE_MAX)}\007"
-        if is_warp_terminal() and data.get("terminationReason") != "USER_CANCELED":
-            proj = clean_osc(project_name(data), 32)
-            notif_title = f"agy · {proj}" if proj else "agy"
-            notif_body = clean_osc(text, NOTIFY_MAX)
-            seq += f"\033]777;notify;{notif_title};{notif_body}\007"
-        emit_tty(tty_spec, seq)
+        emit_tty(tty_spec, f"\033]0;○ {clean_osc(text, TITLE_MAX)}\007")
 
 
 def main():

@@ -4,7 +4,7 @@
 Run periodically (launchd, see install-titles.sh). Each run finds live sessions, re-summarizes the ones that
 changed (one batched call per tool: `claude -p` for Claude Code, `agy acp` for agy), and pushes the summary to Warp:
   agy          -> terminal title (OSC 0); Warp lists non-agent terminals by title. When agy-plugin/ is installed,
-                  PreInvocation/Stop hooks flip ●/○ in real time and emit Warp OSC 777 completion notifications.
+                  PreInvocation/Stop hooks flip ●/○ in real time.
   Claude Code  -> Warp lists it by the `query` of its warp://cli-agent events, not the title. While the session
                   is busy we send a `prompt_submit` event (keeps status "working", no notification). Idle sessions
                   can only be relabelled by a `stop` event, which notifies — so that is left to the forked plugin's
