@@ -273,7 +273,7 @@ def _claim_pidfile():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="haiku", help="claude model for Claude Code sessions (and {model} placeholder in --llm-cmd)")
-    ap.add_argument("--agy-model", default="gemini-3.8-flash-low", help="agy model for agy sessions (see `agy models`)")
+    ap.add_argument("--agy-model", default="auto", help="agy model for agy sessions ('auto' picks the lightest available model; see `agy models`)")
     ap.add_argument("--llm-cmd", default="", help="custom summarizer command reading prompt on stdin (overrides DIGEST_LLM_CMD), e.g. 'claude-x -p'")
     ap.add_argument("--llm-cmd-b64", default="", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="print what would be sent, don't write to ttys")

@@ -526,8 +526,58 @@ def agy_configured_model():
         return None
 
 
+_AGY_EFFORT_RANK = {"minimal": 0, "none": 0, "instant": 0, "fast": 0, "low": 1, "medium": 3, "high": 4, "xhigh": 5, "max": 5}
+
+
+def agy_pick_light_model(available):
+    """Pick the lightest/cheapest non-orchestrator model from ACP availableModels; None if empty."""
+    cands = []
+    for idx, m in enumerate(available or []):
+        if not isinstance(m, dict):
+            continue
+        mid = (m.get("modelId") or "").strip()
+        if not mid:
+            continue
+        name = (m.get("name") or "").strip()
+        id_toks = [t for t in re.split(r"[^a-z0-9]+", mid.lower()) if t]
+        if id_toks and id_toks[-1] in _AGY_EFFORT_RANK:
+            effort_tok, family, effort_rank = id_toks[-1], "-".join(id_toks[:-1]), _AGY_EFFORT_RANK[id_toks[-1]]
+        else:
+            effort_tok, family, effort_rank = None, "-".join(id_toks), 2
+        toks = set(re.split(r"[^a-z0-9]+", f"{mid} {name}".lower()))
+        cands.append((mid, family, effort_tok, effort_rank, toks, idx))
+    if not cands:
+        return None
+    xhigh_families = {fam for _, fam, eff, _, toks, _ in cands if "orchestrator" not in toks and eff in ("xhigh", "max")}
+
+    def rank(c):
+        _, fam, _, eff_rank, toks, idx = c
+        is_orch = 1 if "orchestrator" in toks else 0
+        if "flash" in toks and "lite" in toks:
+            tier = 0
+        elif "flash" in toks:
+            tier = 1
+        elif {"lite", "mini", "nano", "haiku"} & toks:
+            tier = 2
+        elif "gemini" in toks and not ({"pro", "ultra"} & toks):
+            tier = 3
+        elif "sonnet" in toks:
+            tier = 4
+        elif {"pro", "ultra"} & toks:
+            tier = 5
+        elif "opus" in toks:
+            tier = 6
+        else:
+            tier = 7
+        return (is_orch, tier, 1 if fam in xhigh_families else 0, eff_rank, idx)
+
+    return min(cands, key=rank)[0]
+
+
 def agy_resolve_model(requested, available):
-    """Map an explicit model slug/display name (or settings.json default when requested is None) to an ACP modelId."""
+    """Map an explicit model slug/display name, 'auto' (lightest available), or settings.json default to an ACP modelId."""
+    if isinstance(requested, str) and requested.strip().lower() == "auto":
+        return agy_pick_light_model(available)
     target = requested or agy_configured_model()
     if not target:
         return None
