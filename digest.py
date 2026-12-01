@@ -34,7 +34,8 @@ CC_SESSIONS = os.path.join(HOME, ".claude", "sessions")
 CC_PROJECTS = os.path.join(HOME, ".claude", "projects")
 AGY = os.path.join(HOME, ".gemini", "antigravity-cli")
 AGY_TRANSCRIPT = os.path.join(AGY, "brain", "{}", ".system_generated", "logs", "transcript.jsonl")
-AGY_PRINT = re.compile(r"(?:^(\S*[/\\])?agy(\.exe)?\s+acp(\s|$)|\s(-p|--print|--prompt)(=|\s|$))", re.I)  # headless/ACP agy (e.g. our own summarizer), never a terminal session
+AGY_BIN = r"(?:agy|antigravity)"
+AGY_PRINT = re.compile(rf"(?:^(\S*[/\\])?{AGY_BIN}(\.exe)?(?:\s+-\S+(?:\s+(?!acp(?:\s|$))[^-\s]\S*)?)*\s+acp(\s|$)|\s(-p|--print|--prompt)(=|\s|$))", re.I)  # headless/ACP agy (e.g. our own summarizer), never a terminal session
 AGY_WORKDIR = os.path.join(HOME, ".cache", "warp-session-digest", "agy")  # cwd & isolated ACP state parent, so summarizer calls never touch a real workspace or ~/.gemini/antigravity-cli
 
 # Commands worth surfacing in the digest; extend with DIGEST_EXTRA_CMDS (a regex alternation, e.g. "mycli deploy|ship\.sh").
@@ -46,7 +47,7 @@ except re.error as err:
 EDIT_TOOLS_CC = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NOISE_PREFIX = ("<local-command", "<task-notification", "<system-reminder", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat: The messages below", "[Request interrupted", "This session is being continued")
 LLM_TIMEOUT_S = 300
-SUMMARY_LANG = os.environ.get("DIGEST_LANG", "English")  # language of generated summaries and labels
+SUMMARY_LANG = os.environ.get("DIGEST_LANG", "").strip() or "English"  # language of generated summaries and labels
 LLM_CMD = os.environ.get("DIGEST_LLM_CMD", "").strip()  # optional custom summarizer command (reads prompt on stdin, prints reply on stdout), e.g. "claude-x -p"
 NO_TTY = ("??", "?", "-")  # macOS / Linux ps spelling of "no controlling terminal"
 
@@ -402,13 +403,13 @@ def agy_own_convs(win_owners=None):
         owners = win_owners if win_owners is not None else _win_agy_lock_owners()
         for pid in ancestors():
             exe = (snap.get(pid) or (0, ""))[1]
-            if re.match(r"agy(\.exe)?$", exe, re.I):
+            if re.match(rf"{AGY_BIN}(\.exe)?$", exe, re.I):
                 own.update(owners.get(pid, []))
         return own
     out = subprocess.run(["ps", "-o", "pid=,command=", "-p", ",".join(map(str, ancestors()))], capture_output=True, text=True).stdout
     for line in out.splitlines():
         pid, _, cmd = line.strip().partition(" ")
-        if re.match(r"(\S*/)?agy(\s|$)", cmd.strip()):
+        if re.match(rf"(\S*/)?{AGY_BIN}(\s|$)", cmd.strip()):
             own.update(agy_open_convs(pid))
     return own
 
@@ -430,7 +431,7 @@ def agy_targets(scope_since, live, procs):
     # live: each agy process on a tty holds brain/<conversationId> dirs (or presence/<cid>.lock on Windows).
     targets, seen = [], set()
     for pid, (tty, _, cmd) in procs.items():
-        if tty in NO_TTY or not re.match(r"(\S*[/\\])?agy(\.exe)?(\s|$)", cmd, re.I) or AGY_PRINT.search(cmd) or pid in ancestors():
+        if tty in NO_TTY or not re.match(rf"(\S*[/\\])?{AGY_BIN}(\.exe)?(\s|$)", cmd, re.I) or AGY_PRINT.search(cmd) or pid in ancestors():
             continue
         convs = win_owners.get(pid, []) if IS_WIN else agy_open_convs(pid)
         for cid in convs:
@@ -504,7 +505,7 @@ def find_bin(name):
     if IS_WIN:
         candidates += [os.path.join(HOME, ".local", "bin", f"{name}{ext}") for ext in (".exe", ".cmd")]
     else:
-        candidates += [os.path.join(HOME, ".local", "bin", name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
+        candidates += [os.path.join(HOME, ".local", "bin", name), os.path.join(HOME, "homebrew", "bin", name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
     for p in candidates:
         if p and os.path.isfile(p) and (IS_WIN or os.access(p, os.X_OK)):
             return p
@@ -942,6 +943,68 @@ def decode_llm_cmd(raw, raw_b64):
     return (raw or "").strip()
 
 
+def _kill_proc_tree(p):
+    if IS_WIN:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=3,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
+def _run_llm_proc(cmd, prompt, timeout, env=None):
+    """Run a non-interactive LLM subprocess detached from the controlling TTY, cleaning up its whole process group on timeout/interrupt."""
+    os.makedirs(AGY_WORKDIR, exist_ok=True)
+    kw = {"cwd": AGY_WORKDIR, "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+          "text": True, "encoding": "utf-8", "errors": "replace"}
+    if env is not None:
+        kw["env"] = env
+    if IS_WIN:
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kw["start_new_session"] = True
+    p = subprocess.Popen(cmd, **kw)
+    try:
+        stdout, stderr = p.communicate(input=prompt, timeout=timeout)
+        return stdout, stderr, p.returncode
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(p)
+        try:
+            p.communicate(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    except BaseException:
+        _kill_proc_tree(p)
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        for stream in (p.stdin, p.stdout, p.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
 def custom_llm(cmd_str, prompt, model, timeout):
     """Run a user-configured summarizer command (reads prompt on stdin, prints reply on stdout). Supports optional {model} placeholder."""
     try:
@@ -961,13 +1024,8 @@ def custom_llm(cmd_str, prompt, model, timeout):
         cmd[0] = os.path.abspath(exe)
     else:
         cmd[0] = find_bin(exe) or exe
-    kw = {"cwd": AGY_WORKDIR}
-    if IS_WIN:
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        os.makedirs(AGY_WORKDIR, exist_ok=True)
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **kw)
-        stdout, stderr, rc = r.stdout, r.stderr, r.returncode
+        stdout, stderr, rc = _run_llm_proc(cmd, prompt, timeout)
     except subprocess.TimeoutExpired:
         return False, f"{parts[0]} timed out ({timeout}s)"
     except OSError as e:
@@ -992,13 +1050,8 @@ def llm(prompt, backend, model, timeout, llm_cmd=None):
         "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
         "--system-prompt", "You are a concise summarizer.",
     ] + (["--model", model] if model else [])
-    kw = {"cwd": AGY_WORKDIR, "env": {**os.environ, "CLAUDE_CODE_SAFE_MODE": "1"}}
-    if IS_WIN:
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        os.makedirs(AGY_WORKDIR, exist_ok=True)
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **kw)
-        stdout, stderr, rc = r.stdout, r.stderr, r.returncode
+        stdout, stderr, rc = _run_llm_proc(cmd, prompt, timeout, env={**os.environ, "CLAUDE_CODE_SAFE_MODE": "1"})
     except subprocess.TimeoutExpired:
         return False, f"claude -p timed out ({timeout}s)"
     except OSError as e:
@@ -1110,8 +1163,13 @@ def main():
     ap.add_argument("--model", default="sonnet", help="model when claude writes the report, and {model} placeholder in --llm-cmd (default sonnet)")
     ap.add_argument("--agy-model", help="model when agy writes the report (default: agy's configured model; see `agy models`)")
     ap.add_argument("--tool", choices=["all", "claude", "agy"], default="all")
+    ap.add_argument("--lang", default="", help="override DIGEST_LANG")
     ap.add_argument("--extra-cmds", default="", help="extra notable-command regex alternation (alternative to DIGEST_EXTRA_CMDS)")
     args = ap.parse_args()
+
+    if args.lang.strip():
+        global SUMMARY_LANG
+        SUMMARY_LANG = args.lang.strip()
 
     if args.extra_cmds:
         global NOTABLE_CMD
