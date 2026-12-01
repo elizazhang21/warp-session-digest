@@ -219,7 +219,7 @@ def agy_busy(s, now=None):
             updated_at = float(st.get("updatedAt") or 0)
             pid = st.get("pid")
             same_pid = not pid or not s["t"].get("pid") or pid == s["t"]["pid"]
-            if same_pid and status == "busy" and now - updated_at < 3600:
+            if same_pid and status == "busy" and now - max(updated_at, mtime) < 600:
                 return True
             if status == "idle" and mtime <= updated_at + 5 and last_prompt_epoch(s["d"]) <= updated_at + 2:
                 return False

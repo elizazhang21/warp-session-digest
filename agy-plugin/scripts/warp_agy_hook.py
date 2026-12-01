@@ -7,6 +7,7 @@ Runs on PreInvocation and Stop (see hooks.json):
                    and emits a standard OSC 777 Warp completion notification (without masquerading as Claude Code).
 """
 import ctypes
+import datetime as dt
 import json
 import os
 import re
@@ -27,11 +28,23 @@ AGY_PRESENCE = os.path.join(HOME, ".gemini", "antigravity-cli", "presence")
 TITLE_MAX = 48
 NOTIFY_MAX = 120
 NO_TTY = ("??", "?", "-", "")
-AGY_EXE_RE = re.compile(r"^(?:\S*[/\\])?(?:agy|antigravity)(?:\.exe)?(?:\s|$)", re.I)
+AGY_BIN = r"(?:agy|antigravity)"
+AGY_EXE_RE = re.compile(rf"^(?:\S*[/\\])?{AGY_BIN}(?:\.exe)?(?:\s|$)", re.I)
 AGY_HEADLESS_RE = re.compile(
-    r"(?:^(?:\S*[/\\])?(?:agy|antigravity)(?:\.exe)?(?:\s+\S+)*\s+acp(?:\s|$)|\s(?:-p|--print|--prompt)(?:=|\s|$))",
+    rf"(?:^(?:\S*[/\\])?{AGY_BIN}(?:\.exe)?(?:\s+-\S+(?:\s+(?!acp(?:\s|$))[^-\s]\S*)?)*\s+acp(?:\s|$)|\s(?:-p|--print|--prompt)(?:=|\s|$))",
     re.I,
 )
+
+
+def parse_ts(s):
+    if not s:
+        return 0.0
+    s = s.replace("Z", "+00:00")
+    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
+    try:
+        return dt.datetime.fromisoformat(s).astimezone().timestamp()
+    except ValueError:
+        return 0.0
 
 
 def strip_tags(s):
@@ -46,7 +59,7 @@ def clean_osc(text, limit=TITLE_MAX):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def cached_summary(conversation_id):
+def cached_summary(conversation_id, newer_than=0.0):
     if not conversation_id or not os.path.isfile(STATE_FILE):
         return ""
     try:
@@ -55,35 +68,66 @@ def cached_summary(conversation_id):
         if isinstance(state, dict):
             entry = state.get(f"agy:{conversation_id}")
             if isinstance(entry, dict):
+                at = float(entry.get("at") or 0)
+                if newer_than and at <= newer_than:
+                    return ""
                 return (entry.get("title") or "").strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         pass
     return ""
 
 
-def fallback_prompt_from_transcript(transcript_path, nbytes=32 * 1024):
+def inspect_transcript(transcript_path, tail_bytes=256 * 1024, head_bytes=64 * 1024):
+    """Return (is_human_conv, last_prompt_ts, last_prompt_text).
+
+    Subagent transcripts have no USER_INPUT with source == USER_EXPLICIT.
+    """
     if not transcript_path or not os.path.isfile(transcript_path):
-        return ""
+        return True, time.time(), ""
     try:
+        size = os.path.getsize(transcript_path)
+        if size == 0:
+            return True, time.time(), ""
         with open(transcript_path, "rb") as fh:
-            size = os.path.getsize(transcript_path)
-            if size > nbytes:
-                fh.seek(size - nbytes)
-                lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+                tail_lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
             else:
-                lines = fh.read().decode("utf-8", "replace").splitlines()
+                tail_lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return ""
-    for line in reversed(lines):
+        return True, 0.0, ""
+
+    found_human, human_ts = False, 0.0
+    for line in reversed(tail_lines):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
         if isinstance(entry, dict) and entry.get("type") == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+            ts = parse_ts(entry.get("created_at"))
+            if not found_human:
+                found_human, human_ts = True, ts
             txt = strip_tags(entry.get("content") or "")
             if txt:
-                return txt
-    return ""
+                return True, ts, txt
+    if found_human:
+        return True, human_ts, ""
+
+    if size > tail_bytes:
+        try:
+            with open(transcript_path, "rb") as fh:
+                head_lines = fh.read(head_bytes).decode("utf-8", "replace").splitlines()
+        except OSError:
+            return True, 0.0, ""
+        for line in head_lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("type") == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+                return True, 0.0, ""
+
+    return False, 0.0, ""
 
 
 def project_name(data):
@@ -95,17 +139,14 @@ def project_name(data):
     return os.path.basename(os.path.normpath(cwd)) if cwd else ""
 
 
-def resolve_label(data, conversation_id):
-    summary = cached_summary(conversation_id)
+def resolve_text(data, conversation_id, last_prompt_ts=0.0, fallback_prompt=""):
+    summary = cached_summary(conversation_id, newer_than=last_prompt_ts)
     if summary:
-        return clean_osc(summary, TITLE_MAX)
-    prompt = strip_tags(data.get("lastUserInput") or "")
-    if not prompt:
-        prompt = fallback_prompt_from_transcript(data.get("transcriptPath") or "")
+        return summary
+    prompt = strip_tags(data.get("lastUserInput") or "") or fallback_prompt
     if prompt:
-        return clean_osc(prompt, TITLE_MAX)
-    proj = project_name(data)
-    return clean_osc(proj or "agy", TITLE_MAX)
+        return prompt
+    return project_name(data) or "agy"
 
 
 def _win_proc_snapshot():
@@ -184,7 +225,7 @@ def find_cli_target(conversation_id):
                 break
             seen.add(pid)
             ppid, exe = snap[pid]
-            if re.match(r"^(?:agy|antigravity)(?:\.exe)?$", exe or "", re.I):
+            if re.match(rf"^{AGY_BIN}(?:\.exe)?$", exe or "", re.I):
                 return pid, f"pid:{pid}"
             pid = ppid
         return None
@@ -250,13 +291,20 @@ def emit_tty(tty_spec, seq):
 def write_status(conversation_id, status, pid):
     os.makedirs(STATUS_DIR, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=STATUS_DIR, prefix=f".{conversation_id}.")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"status": status, "pid": pid, "updatedAt": time.time()}, fh)
-    os.replace(tmp, os.path.join(STATUS_DIR, f"{conversation_id}.json"))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"status": status, "pid": pid, "updatedAt": time.time()}, fh)
+        os.replace(tmp, os.path.join(STATUS_DIR, f"{conversation_id}.json"))
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def is_warp_terminal():
-    if os.environ.get("WARP_DIGEST_NO_NOTIFY"):
+    if os.environ.get("WARP_DIGEST_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
         return False
     return bool(
         os.environ.get("TERM_PROGRAM") == "WarpTerminal"
@@ -268,9 +316,13 @@ def is_warp_terminal():
 
 def handle_event(event, data):
     cid = (data.get("conversationId") or "").strip()
-    norm_tp = (data.get("transcriptPath") or "").replace("\\", "/")
+    transcript_path = data.get("transcriptPath") or ""
+    norm_tp = transcript_path.replace("\\", "/")
     # Only act on main Antigravity CLI conversations (skip Desktop/IDE and subagent transcripts).
     if not cid or f"/antigravity-cli/brain/{cid}/" not in norm_tp:
+        return
+    is_human, last_prompt_ts, fallback_prompt = inspect_transcript(transcript_path)
+    if not is_human:
         return
 
     target = find_cli_target(cid)
@@ -280,18 +332,18 @@ def handle_event(event, data):
 
     if event == "PreInvocation":
         write_status(cid, "busy", agy_pid)
-        label = resolve_label(data, cid)
-        emit_tty(tty_spec, f"\033]0;● {label}\007")
+        text = resolve_text(data, cid, last_prompt_ts, fallback_prompt)
+        emit_tty(tty_spec, f"\033]0;● {clean_osc(text, TITLE_MAX)}\007")
     elif event == "Stop":
         if data.get("fullyIdle") is False:
             return
         write_status(cid, "idle", agy_pid)
-        label = resolve_label(data, cid)
-        seq = f"\033]0;○ {label}\007"
+        text = resolve_text(data, cid, last_prompt_ts, fallback_prompt)
+        seq = f"\033]0;○ {clean_osc(text, TITLE_MAX)}\007"
         if is_warp_terminal() and data.get("terminationReason") != "USER_CANCELED":
             proj = clean_osc(project_name(data), 32)
             notif_title = f"agy · {proj}" if proj else "agy"
-            notif_body = clean_osc(label, NOTIFY_MAX)
+            notif_body = clean_osc(text, NOTIFY_MAX)
             seq += f"\033]777;notify;{notif_title};{notif_body}\007"
         emit_tty(tty_spec, seq)
 

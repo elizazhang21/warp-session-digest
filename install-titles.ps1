@@ -64,8 +64,14 @@ $AgyCmd = Get-Command agy -ErrorAction SilentlyContinue
 if ($AgyCmd) {
     try {
         & agy plugin install (Join-Path $Repo "agy-plugin") 2>&1 | Out-Null
-        Write-Host "agy plugin: warp-digest installed (real-time busy/idle titles + Warp notifications)"
-    } catch {}
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "agy plugin: warp-digest installed (real-time busy/idle titles + Warp notifications)"
+        } else {
+            Write-Warning "agy plugin install failed (exit code $LASTEXITCODE)"
+        }
+    } catch {
+        Write-Warning "agy plugin install failed: $_"
+    }
 }
 
 Write-Host "installed Scheduled Task '$TaskName' (log: $LogPath)"
