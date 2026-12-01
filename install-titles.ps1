@@ -65,7 +65,7 @@ if ($AgyCmd) {
     try {
         & agy plugin install (Join-Path $Repo "agy-plugin") 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "agy plugin: warp-digest installed (real-time busy/idle titles + Warp notifications)"
+            Write-Host "agy plugin: warp-digest installed (real-time busy/idle titles)"
         } else {
             Write-Warning "agy plugin install failed (exit code $LASTEXITCODE)"
         }

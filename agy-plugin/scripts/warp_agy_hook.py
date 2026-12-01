@@ -6,7 +6,6 @@ Runs on PreInvocation and Stop (see hooks.json):
   Stop          -> when fullyIdle is true, records status="idle" and sets terminal title to `○ <summary or prompt>`.
 """
 import ctypes
-import datetime as dt
 import json
 import os
 import re
@@ -34,17 +33,6 @@ AGY_HEADLESS_RE = re.compile(
 )
 
 
-def parse_ts(s):
-    if not s:
-        return 0.0
-    s = s.replace("Z", "+00:00")
-    s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
-    try:
-        return dt.datetime.fromisoformat(s).astimezone().timestamp()
-    except ValueError:
-        return 0.0
-
-
 def strip_tags(s):
     for tag in ("system-reminder", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE", "LEARN", "PLAN", "SUBAGENT"):
         s = re.sub(rf"<{tag}>.*?</{tag}>", "", s or "", flags=re.S)
@@ -57,7 +45,7 @@ def clean_osc(text, limit=TITLE_MAX):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def cached_summary(conversation_id, newer_than=0.0):
+def cached_summary(conversation_id):
     if not conversation_id or not os.path.isfile(STATE_FILE):
         return ""
     try:
@@ -66,9 +54,6 @@ def cached_summary(conversation_id, newer_than=0.0):
         if isinstance(state, dict):
             entry = state.get(f"agy:{conversation_id}")
             if isinstance(entry, dict):
-                at = float(entry.get("at") or 0)
-                if newer_than and at <= newer_than:
-                    return ""
                 return (entry.get("title") or "").strip()
     except (OSError, ValueError, TypeError):
         pass
@@ -76,16 +61,16 @@ def cached_summary(conversation_id, newer_than=0.0):
 
 
 def inspect_transcript(transcript_path, tail_bytes=256 * 1024, head_bytes=64 * 1024):
-    """Return (is_human_conv, last_prompt_ts, last_prompt_text).
+    """Return (is_human_conv, last_prompt_text).
 
     Subagent transcripts have no USER_INPUT with source == USER_EXPLICIT.
     """
     if not transcript_path or not os.path.isfile(transcript_path):
-        return True, time.time(), ""
+        return True, ""
     try:
         size = os.path.getsize(transcript_path)
         if size == 0:
-            return True, time.time(), ""
+            return True, ""
         with open(transcript_path, "rb") as fh:
             if size > tail_bytes:
                 fh.seek(size - tail_bytes)
@@ -93,39 +78,37 @@ def inspect_transcript(transcript_path, tail_bytes=256 * 1024, head_bytes=64 * 1
             else:
                 tail_lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return True, 0.0, ""
+        return True, ""
 
-    found_human, human_ts = False, 0.0
+    found_human = False
     for line in reversed(tail_lines):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
         if isinstance(entry, dict) and entry.get("type") == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
-            ts = parse_ts(entry.get("created_at"))
-            if not found_human:
-                found_human, human_ts = True, ts
+            found_human = True
             txt = strip_tags(entry.get("content") or "")
             if txt:
-                return True, ts, txt
+                return True, txt
     if found_human:
-        return True, human_ts, ""
+        return True, ""
 
     if size > tail_bytes:
         try:
             with open(transcript_path, "rb") as fh:
                 head_lines = fh.read(head_bytes).decode("utf-8", "replace").splitlines()
         except OSError:
-            return True, 0.0, ""
+            return True, ""
         for line in head_lines:
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue
             if isinstance(entry, dict) and entry.get("type") == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
-                return True, 0.0, ""
+                return True, ""
 
-    return False, 0.0, ""
+    return False, ""
 
 
 def project_name(data):
@@ -137,8 +120,11 @@ def project_name(data):
     return os.path.basename(os.path.normpath(cwd)) if cwd else ""
 
 
-def resolve_text(data, conversation_id, last_prompt_ts=0.0, fallback_prompt=""):
-    summary = cached_summary(conversation_id, newer_than=last_prompt_ts)
+def resolve_text(data, conversation_id, fallback_prompt=""):
+    # Keep showing the cached digest summary while busy/idle transitions happen;
+    # titles.py refreshes the summary on its next 30s tick. Only fall back to
+    # raw prompt text before a conversation has any summary yet.
+    summary = cached_summary(conversation_id)
     if summary:
         return summary
     prompt = strip_tags(data.get("lastUserInput") or "") or fallback_prompt
@@ -308,7 +294,7 @@ def handle_event(event, data):
     # Only act on main Antigravity CLI conversations (skip Desktop/IDE and subagent transcripts).
     if not cid or f"/antigravity-cli/brain/{cid}/" not in norm_tp:
         return
-    is_human, last_prompt_ts, fallback_prompt = inspect_transcript(transcript_path)
+    is_human, fallback_prompt = inspect_transcript(transcript_path)
     if not is_human:
         return
 
@@ -319,13 +305,13 @@ def handle_event(event, data):
 
     if event == "PreInvocation":
         write_status(cid, "busy", agy_pid)
-        text = resolve_text(data, cid, last_prompt_ts, fallback_prompt)
+        text = resolve_text(data, cid, fallback_prompt)
         emit_tty(tty_spec, f"\033]0;● {clean_osc(text, TITLE_MAX)}\007")
     elif event == "Stop":
         if data.get("fullyIdle") is False:
             return
         write_status(cid, "idle", agy_pid)
-        text = resolve_text(data, cid, last_prompt_ts, fallback_prompt)
+        text = resolve_text(data, cid, fallback_prompt)
         emit_tty(tty_spec, f"\033]0;○ {clean_osc(text, TITLE_MAX)}\007")
 
 

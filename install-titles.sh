@@ -45,7 +45,7 @@ if command -v claude >/dev/null; then
 fi
 if command -v agy >/dev/null; then
   if agy plugin install "$REPO/agy-plugin" >/dev/null 2>&1; then
-    echo "agy plugin: warp-digest installed (real-time busy/idle titles + Warp notifications)"
+    echo "agy plugin: warp-digest installed (real-time busy/idle titles)"
   else
     echo "warning: agy plugin install failed" >&2
   fi
