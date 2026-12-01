@@ -3,7 +3,8 @@
 
 Run periodically (launchd, see install-titles.sh). Each run finds live sessions, re-summarizes the ones that
 changed (one batched call per tool: `claude -p` for Claude Code, `agy acp` for agy), and pushes the summary to Warp:
-  agy          -> terminal title (OSC 0); Warp lists non-agent terminals by title.
+  agy          -> terminal title (OSC 0); Warp lists non-agent terminals by title. When agy-plugin/ is installed,
+                  PreInvocation/Stop hooks flip ●/○ in real time and emit Warp OSC 777 completion notifications.
   Claude Code  -> Warp lists it by the `query` of its warp://cli-agent events, not the title. While the session
                   is busy we send a `prompt_submit` event (keeps status "working", no notification). Idle sessions
                   can only be relabelled by a `stop` event, which notifies — so that is left to the forked plugin's
@@ -25,9 +26,10 @@ import digest  # noqa: E402
 
 IS_WIN = sys.platform == "win32"
 STATE = os.environ.get("WARP_DIGEST_STATE") or os.path.join(os.path.expanduser("~"), ".cache", "warp-session-digest", "titles.json")
+AGY_STATUS_DIR = os.environ.get("WARP_DIGEST_AGY_STATUS_DIR") or os.path.join(os.path.dirname(STATE), "agy-status")
 PIDFILE = os.path.join(os.path.dirname(STATE), "titles.pid")
 REFRESH_S = 180          # min seconds between re-summaries of one session (a new prompt bypasses this)
-BUSY_WINDOW_S = 60       # agy has no status file: busy = transcript written within this window
+BUSY_WINDOW_S = 60       # fallback when agy-plugin is not installed: busy = transcript written within this window
 SETTLE_S = 5             # don't relabel a Claude session whose busy/idle status flipped this recently
 TITLE_MAX = 48
 LLM_TIMEOUT_S = 120
@@ -204,6 +206,46 @@ def cc_status_now(pid):
         return None, 0
 
 
+def agy_busy(s, now=None):
+    """Prefer real-time status from agy-plugin hooks; fall back to transcript mtime when absent or superseded."""
+    now = time.time() if now is None else now
+    mtime = os.path.getmtime(s["path"]) if os.path.exists(s["path"]) else 0.0
+    st_path = os.path.join(AGY_STATUS_DIR, f"{s['t']['id']}.json")
+    try:
+        with open(st_path, encoding="utf-8", errors="replace") as f:
+            st = json.load(f)
+        if isinstance(st, dict):
+            status = st.get("status")
+            updated_at = float(st.get("updatedAt") or 0)
+            pid = st.get("pid")
+            same_pid = not pid or not s["t"].get("pid") or pid == s["t"]["pid"]
+            if same_pid and status == "busy" and now - updated_at < 3600:
+                return True
+            if status == "idle" and mtime <= updated_at + 5 and last_prompt_epoch(s["d"]) <= updated_at + 2:
+                return False
+    except (OSError, ValueError, TypeError):
+        pass
+    return (now - mtime < BUSY_WINDOW_S) if mtime else False
+
+
+def _prune_agy_status(live_agy_ids, now):
+    if not os.path.isdir(AGY_STATUS_DIR):
+        return
+    try:
+        names = os.listdir(AGY_STATUS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json") or name[:-5] in live_agy_ids:
+            continue
+        p = os.path.join(AGY_STATUS_DIR, name)
+        try:
+            if now - os.path.getmtime(p) >= 86400:
+                os.remove(p)
+        except OSError:
+            pass
+
+
 def run_once(model, agy_model, dry_run, llm_cmd=""):
     state, now = load_state(), time.time()
     sessions = live_sessions()
@@ -238,7 +280,7 @@ def run_once(model, agy_model, dry_run, llm_cmd=""):
         if not title:
             continue
         if s["key"].startswith("agy:"):
-            busy = time.time() - os.path.getmtime(s["path"]) < BUSY_WINDOW_S if os.path.exists(s["path"]) else False
+            busy = agy_busy(s)
             label = f"{'●' if busy else '○'} {title}"
             if dry_run:
                 print(f"{s['tty']}\ttitle\t{label}")
@@ -262,6 +304,7 @@ def run_once(model, agy_model, dry_run, llm_cmd=""):
     state = {k: v for k, v in state.items() if k in live_keys or now - v.get("at", 0) < 86400}
     if not dry_run:
         save_state(state)
+        _prune_agy_status({s["t"]["id"] for s in sessions if s["key"].startswith("agy:")}, now)
 
 
 def _claim_pidfile():

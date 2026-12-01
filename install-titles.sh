@@ -1,8 +1,9 @@
 #!/bin/sh
 # Install a launchd agent that keeps Warp session titles = one-line summaries (runs titles.py every 30s),
-# and swap Warp's official Claude Code plugin for the fork in claude-plugin/ (labels idle sessions with the summary).
+# swap Warp's official Claude Code plugin for the fork in claude-plugin/, and install agy-plugin/ for agy.
 # Uninstall: launchctl bootout gui/$(id -u)/com.user.warp-session-titles; rm ~/Library/LaunchAgents/com.user.warp-session-titles.plist
 #            claude plugin uninstall warp-digest@warp-session-digest; claude plugin enable warp@claude-code-warp
+#            agy plugin uninstall warp-digest
 set -e
 REPO="$(cd "$(dirname "$0")" && pwd)"
 PY="$(python3 -c 'import sys;print(sys.executable)')"
@@ -41,5 +42,8 @@ if command -v claude >/dev/null; then
   claude plugin install warp-digest@warp-session-digest || true
   claude plugin disable warp@claude-code-warp 2>/dev/null || true
   echo "Claude Code plugin: warp-digest enabled, warp@claude-code-warp disabled (applies to new sessions; /reload-plugins in open ones)"
+fi
+if command -v agy >/dev/null; then
+  agy plugin install "$REPO/agy-plugin" >/dev/null 2>&1 && echo "agy plugin: warp-digest installed (real-time busy/idle titles + Warp notifications)" || true
 fi
 echo "installed $PLIST (log: $LOG)"

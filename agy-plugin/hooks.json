@@ -1,0 +1,18 @@
+{
+  "warp-digest": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/warp_agy_hook.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/warp_agy_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
